@@ -4,5 +4,5 @@ export default defineConfig({
   plugins: [react()],
   base: '/truck-navigation-simulator/',
   test: { include: ['tests/**/*.test.ts'] },
-  build: { chunkSizeWarningLimit: 1800 }
+  build: { chunkSizeWarningLimit: 1800 },
 });

@@ -58,6 +58,7 @@ GitHub Actions verifies main/PR changes, builds dist, then deploys main to the g
 SebLab remains an independent Angular deployment. Its public/projects.json links to this URL without importing the React or WebGL runtime. Revert a release commit and push main to roll back.
 
 Technical references:
+
 - https://maplibre.org/maplibre-gl-js/docs/API/interfaces/CustomLayerInterface/
 - https://maplibre.org/maplibre-gl-js/docs/guides/v5-to-v6-migration-guide/
 - https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages
