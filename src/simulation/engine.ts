@@ -1,4 +1,15 @@
-import { mainRoute, sample, offset, match, type Route, type Pose, type Scenario, type Match } from '../domain/route';
+import {
+  mainRoute,
+  sample,
+  drive,
+  offset,
+  match,
+  targetSpeed,
+  type Route,
+  type Pose,
+  type Scenario,
+  type Match,
+} from '../domain/route';
 export type Snapshot = {
   time: number;
   progress: number;
@@ -13,6 +24,9 @@ export type Snapshot = {
   accuracy: number;
 };
 const step = 1 / 60;
+/** Detour scenario: lateral excursion window (s) and peak offset (m). Loss scenario: GPS outage window (s). */
+export const DETOUR = { start: 16, end: 44, amplitude: 65 },
+  LOSS = { start: 18, end: 31 };
 // Stateless seeded noise: replay and seek cannot change the random sequence.
 function random(seed: number, index: number) {
   let t = (seed + Math.imul(index, 0x6d2b79f5)) | 0;
@@ -31,6 +45,8 @@ export class Engine {
   private lastGps = 0;
   private offFor = 0;
   private goodFor = 0;
+  /** Route heading when the detour began; the excursion stays perpendicular to it. */
+  private detourHeading: number | undefined;
   constructor(route = mainRoute, scenario: Scenario = 'baseline') {
     this.route = route;
     this.scenario = scenario;
@@ -60,6 +76,7 @@ export class Engine {
     this.lastGps = 0;
     this.offFor = 0;
     this.goodFor = 0;
+    this.detourHeading = undefined;
   }
   play() {
     if (this.state.status === 'completed') this.reset();
@@ -91,35 +108,41 @@ export class Engine {
     const s = this.state;
     this.ticks++;
     s.time = this.ticks * step;
-    const corner = this.route.cumulative.some((v) => Math.abs(v - s.progress) < 25);
-    const target = corner ? 5 : 13.9;
+    const target = targetSpeed(this.route, s.progress);
     s.speed = Math.max(0, s.speed + Math.max(-3 * step, Math.min(1.8 * step, target - s.speed)));
     s.progress = Math.min(this.route.length, s.progress + s.speed * step);
-    const p = sample(this.route, s.progress);
-    // A physical lateral excursion, not a fabricated navigation warning.
+    const p = drive(this.route, s.progress);
+    // A physical lateral excursion to the left of the direction of travel at departure,
+    // not a fabricated navigation warning.
     let lateral = 0,
-      lateralVelocity = 0;
-    if (this.scenario === 'detour' && s.time >= 16 && s.time <= 44) {
-      const phase = (Math.PI * (s.time - 16)) / 28;
-      lateral = 65 * Math.sin(phase);
-      lateralVelocity = ((65 * Math.PI) / 28) * Math.cos(phase);
+      lateralVelocity = 0,
+      side = 0;
+    if (this.scenario === 'detour' && s.time >= DETOUR.start && s.time <= DETOUR.end) {
+      this.detourHeading ??= p.heading;
+      const span = DETOUR.end - DETOUR.start,
+        phase = (Math.PI * (s.time - DETOUR.start)) / span;
+      lateral = DETOUR.amplitude * Math.sin(phase);
+      lateralVelocity = ((DETOUR.amplitude * Math.PI) / span) * Math.cos(phase);
+      side = (this.detourHeading * Math.PI) / 180;
     }
-    const headingRad = (p.heading * Math.PI) / 180;
+    // Left of compass heading h is (-cos h, sin h) in (east, north).
+    const h = (p.heading * Math.PI) / 180,
+      ve = Math.sin(h) * s.speed - Math.cos(side) * lateralVelocity,
+      vn = Math.cos(h) * s.speed + Math.sin(side) * lateralVelocity;
     s.pose = {
-      position: offset(p.position, -lateral, 0),
-      heading:
-        ((Math.atan2(Math.sin(headingRad) * s.speed - lateralVelocity, Math.cos(headingRad) * s.speed) * 180) /
-          Math.PI +
-          360) %
-        360,
+      position: offset(p.position, -Math.cos(side) * lateral, Math.sin(side) * lateral),
+      heading: ((Math.atan2(ve, vn) * 180) / Math.PI + 360) % 360,
       speed: s.speed,
       time: s.time,
     };
-    if (this.ticks % 30 === 0 && !(this.scenario === 'loss' && s.time >= 18 && s.time < 31)) {
+    if (this.ticks % 30 === 0 && !(this.scenario === 'loss' && s.time >= LOSS.start && s.time < LOSS.end)) {
       const accuracy = this.scenario === 'noise' ? 20 : 3;
       const index = Math.floor(this.ticks / 30);
+      // Course over ground is noisy too; it degrades with position accuracy.
+      const headingNoise = (random(this.seed ^ 0x5bd1e995, index) - 0.5) * 2 * (accuracy > 10 ? 12 : 4);
       const raw = {
         ...s.pose,
+        heading: (s.pose.heading + headingNoise + 360) % 360,
         position: offset(
           s.pose.position,
           (random(this.seed, index * 2) - 0.5) * accuracy * 2,
@@ -152,10 +175,10 @@ export class Engine {
     }
     if (s.progress >= this.route.length) {
       s.speed = 0;
-      s.pose.speed = 0;
+      s.pose = { ...s.pose, speed: 0 };
       s.status = 'completed';
       s.nav = 'arrived';
-      s.matched = { position: p.position, progress: this.route.length, error: 0, confidence: 1 };
+      s.matched = { position: this.route.points.at(-1)!, progress: this.route.length, error: 0, confidence: 1 };
     }
   }
 }

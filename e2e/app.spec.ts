@@ -15,6 +15,7 @@ test('play pause reset seek and completion', async ({ page }) => {
   await page.getByLabel('Route progress').fill('1000');
   await expect(page.getByTestId('status')).toHaveText('completed');
   await expect(page.getByTestId('speed')).toHaveText('0');
+  await expect(page.getByLabel('Route progress')).toHaveAttribute('aria-valuetext', '100% · 0 m remaining');
   await page.getByRole('button', { name: 'Reset', exact: true }).click();
   await expect(page.getByTestId('sim-time')).toHaveText('0.0 s');
   await page.waitForTimeout(1100);

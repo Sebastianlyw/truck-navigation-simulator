@@ -3,21 +3,30 @@ import { useEffect, useRef } from 'react';
 import { Map, setWorkerUrl, NavigationControl, AttributionControl, GeoJSONSource, Marker } from 'maplibre-gl';
 import { TruckLayer } from './truck';
 import { style, line, collection } from './style';
-import { engine, useLab } from '../store';
-import { angleDelta, offset, sample, mainRoute, type Pose } from '../domain/route';
+import { engine, useLab, type Camera } from '../store';
+import { onFrame } from '../clock';
+import { angleDelta, checkpointsOn, offset, sample, type LngLat, type Pose } from '../domain/route';
 setWorkerUrl(workerUrl);
+const CAMERA_OMEGA = 2.5, // camera bearing spring stiffness (1/s)
+  MAX_TURN_RATE = 75, // camera turn-rate cap (deg/s)
+  FOLLOW_LOOKAHEAD = 55, // m ahead of the truck in follow mode
+  OVERLAY_INTERVAL = 100; // ms between GPS / traveled-line source updates
+const lookAhead = (position: LngLat, bearing: number, distance: number) =>
+  offset(position, Math.sin((bearing * Math.PI) / 180) * distance, Math.cos((bearing * Math.PI) / 180) * distance);
+const cameraBearing = (camera: Camera, pose: Pose) => (camera === 'north' ? 0 : pose.heading);
+
 export function MapView() {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!ref.current) return;
     let map: Map;
-    let frame = 0,
-      last = performance.now(),
-      hud = 0,
+    let overlayAt = 0,
       loaded = false,
       disposed = false,
       lastSequence = -1,
-      lastProgress = -1;
+      lastProgress = -1,
+      bearingVelocity = 0;
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
     const pose = (): Pose => {
       const state = useLab.getState(),
         s = engine.state;
@@ -54,9 +63,20 @@ export function MapView() {
     };
     const start = marker('DEPOT', 'map-label').setLngLat(engine.route.points[0]).addTo(map);
     const end = marker('DISTRIBUTION HUB', 'map-label').setLngLat(engine.route.points.at(-1)!).addTo(map);
-    const clearance = marker('3.8 m · SIMULATED', 'map-label restriction-label')
-      .setLngLat(mainRoute.points[2])
-      .addTo(map);
+    // Restriction labels follow the fixture: shown only for checkpoints on the current, surveyed route.
+    let restrictionMarkers: Marker[] = [];
+    const placeRestrictions = () => {
+      restrictionMarkers.forEach((m) => m.remove());
+      restrictionMarkers = (engine.route.surveyed ? checkpointsOn(engine.route) : []).map(({ checkpoint }) =>
+        marker(
+          `${checkpoint.maxHeight} m · ${checkpoint.maxWeight / 1000} t · SIMULATED`,
+          'map-label restriction-label',
+        )
+          .setLngLat(checkpoint.position)
+          .addTo(map),
+      );
+    };
+    placeRestrictions();
     function install() {
       if (disposed) return;
       map.addSource('route', { type: 'geojson', data: line(engine.route.points) });
@@ -86,6 +106,7 @@ export function MapView() {
         id: 'gps',
         type: 'circle',
         source: 'gps',
+        layout: { visibility: useLab.getState().showGps ? 'visible' : 'none' },
         paint: {
           'circle-radius': 6,
           'circle-color': ['match', ['get', 'kind'], 'raw', '#f6a463', '#63ccff'],
@@ -123,22 +144,19 @@ export function MapView() {
     map.getCanvas().addEventListener('webglcontextrestored', restored);
     const resize = new ResizeObserver(() => map.resize());
     resize.observe(ref.current);
-    const hidden = () => {
-      if (document.hidden) {
-        engine.pause();
-        useLab.getState().publish();
-      }
-      last = performance.now();
-    };
-    document.addEventListener('visibilitychange', hidden);
     const unsubscribe = useLab.subscribe((state, prev) => {
-      if (
+      const jumped =
         Math.abs(state.snapshot.progress - prev.snapshot.progress) > 30 ||
-        (state.snapshot.progress === 0 && prev.snapshot.progress > 0)
-      ) {
+        (state.snapshot.progress === 0 && prev.snapshot.progress > 0);
+      if (jumped) {
         if (state.camera !== 'free') {
-          const p = pose();
-          map.jumpTo({ center: offset(p.position, 0, 55), bearing: state.camera === 'north' ? 0 : p.heading });
+          const p = pose(),
+            bearing = cameraBearing(state.camera, p);
+          bearingVelocity = 0;
+          map.jumpTo({
+            center: lookAhead(p.position, bearing, state.camera === 'follow' ? FOLLOW_LOOKAHEAD : 0),
+            bearing,
+          });
         }
         map.triggerRepaint();
       }
@@ -151,81 +169,86 @@ export function MapView() {
         if (loaded) (map.getSource('route') as GeoJSONSource)?.setData(line(engine.route.points));
         lastSequence = -1;
         lastProgress = -1;
-        clearance.getElement().hidden = state.alternate;
+        placeRestrictions();
       }
       if (state.camera !== prev.camera && state.camera !== 'free')
         map.jumpTo({ pitch: state.camera === 'north' ? 0 : 58, zoom: state.camera === 'north' ? 16.2 : 18 });
       if (state.showGps !== prev.showGps && loaded)
         map.setLayoutProperty('gps', 'visibility', state.showGps ? 'visible' : 'none');
     });
-    function animate(now: number) {
-      if (disposed) return;
-      const dt = Math.min((now - last) / 1000, 0.25);
-      last = now;
-      const state = useLab.getState(),
-        s = engine.state;
-      if (now - hud > 100) {
-        hud = now;
-        if (loaded) {
-          if (s.sequence !== lastSequence || s.progress < lastProgress) {
-            const points =
-              s.gps === 'lost' || !state.showGps
-                ? []
-                : [
-                    {
-                      type: 'Feature' as const,
-                      properties: { kind: 'raw' },
-                      geometry: { type: 'Point' as const, coordinates: s.raw.position },
-                    },
-                    {
-                      type: 'Feature' as const,
-                      properties: { kind: 'matched' },
-                      geometry: { type: 'Point' as const, coordinates: s.matched.position },
-                    },
-                  ];
-            (map.getSource('gps') as GeoJSONSource)?.setData(collection(points));
-            lastSequence = s.sequence;
-          }
-          if (Math.abs(s.progress - lastProgress) > 1 || s.progress === 0) {
-            const p = sample(engine.route, s.progress);
-            const pts = [...engine.route.points.slice(0, p.segment + 1), p.position];
-            (map.getSource('traveled') as GeoJSONSource)?.setData(line(pts));
-            lastProgress = s.progress;
-          }
-        }
+    function updateOverlays() {
+      const s = engine.state;
+      if (s.sequence !== lastSequence || s.progress < lastProgress) {
+        const points =
+          s.gps === 'lost'
+            ? []
+            : [
+                {
+                  type: 'Feature' as const,
+                  properties: { kind: 'raw' },
+                  geometry: { type: 'Point' as const, coordinates: s.raw.position },
+                },
+                {
+                  type: 'Feature' as const,
+                  properties: { kind: 'matched' },
+                  geometry: { type: 'Point' as const, coordinates: s.matched.position },
+                },
+              ];
+        (map.getSource('gps') as GeoJSONSource)?.setData(collection(points));
+        lastSequence = s.sequence;
       }
-      if (loaded && state.camera !== 'free') {
-        const p = pose(),
-          heading = state.camera === 'north' ? 0 : p.heading;
-        const ahead = state.camera === 'follow' ? 55 : 0;
-        const center = offset(
-          p.position,
-          Math.sin((heading * Math.PI) / 180) * ahead,
-          Math.cos((heading * Math.PI) / 180) * ahead,
+      if (Math.abs(s.progress - lastProgress) > 1 || s.progress === 0) {
+        const p = sample(engine.route, s.progress);
+        (map.getSource('traveled') as GeoJSONSource)?.setData(
+          line([...engine.route.points.slice(0, p.segment + 1), p.position]),
         );
-        const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-        const a = reduced ? 1 : 1 - Math.exp(-dt / 0.3),
-          c = map.getCenter();
-        map.jumpTo({
-          center: [c.lng + (center[0] - c.lng) * a, c.lat + (center[1] - c.lat) * a],
-          bearing: map.getBearing() + angleDelta(map.getBearing(), heading) * a,
-        });
+        lastProgress = s.progress;
       }
-      if (s.status === 'running' && loaded) map.triggerRepaint();
-      frame = requestAnimationFrame(animate);
     }
-    frame = requestAnimationFrame(animate);
+    function updateCamera(camera: Camera, dt: number) {
+      const p = pose(),
+        target = cameraBearing(camera, p),
+        reduced = reducedMotion.matches;
+      // Critically damped spring with a turn-rate cap: the bearing eases in and out instead of snapping
+      // when the heading steps (2 Hz GPS heading in matched mode, seeks, camera mode changes).
+      let bearing = map.getBearing();
+      if (reduced) {
+        bearing = target;
+        bearingVelocity = 0;
+      } else
+        for (let rest = dt; rest > 1e-6; rest -= 1 / 60) {
+          const h = Math.min(rest, 1 / 60);
+          bearingVelocity += (CAMERA_OMEGA ** 2 * angleDelta(bearing, target) - 2 * CAMERA_OMEGA * bearingVelocity) * h;
+          bearingVelocity = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, bearingVelocity));
+          bearing += bearingVelocity * h;
+        }
+      // Look ahead along the smoothed camera bearing, so the center does not swing sideways at a turn.
+      const center = lookAhead(p.position, bearing, camera === 'follow' ? FOLLOW_LOOKAHEAD : 0);
+      const a = reduced ? 1 : 1 - Math.exp(-dt / 0.3),
+        c = map.getCenter();
+      map.jumpTo({ center: [c.lng + (center[0] - c.lng) * a, c.lat + (center[1] - c.lat) * a], bearing });
+    }
+    const stopFrames = onFrame((now, dt) => {
+      if (disposed || !loaded) return;
+      if (now - overlayAt > OVERLAY_INTERVAL) {
+        overlayAt = now;
+        updateOverlays();
+      }
+      const camera = useLab.getState().camera;
+      if (camera !== 'free') updateCamera(camera, dt);
+      else bearingVelocity = 0;
+      if (engine.state.status === 'running') map.triggerRepaint();
+    });
     return () => {
       disposed = true;
-      cancelAnimationFrame(frame);
+      stopFrames();
       unsubscribe();
       resize.disconnect();
-      document.removeEventListener('visibilitychange', hidden);
       map.getCanvas().removeEventListener('webglcontextlost', lost);
       map.getCanvas().removeEventListener('webglcontextrestored', restored);
       start.remove();
       end.remove();
-      clearance.remove();
+      restrictionMarkers.forEach((m) => m.remove());
       map.remove();
       useLab.setState({ ready: false });
     };

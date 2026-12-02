@@ -5,6 +5,7 @@ import {
   alternateRoute,
   routeOf,
   sample,
+  drive,
   offset,
   origin,
   angleDelta,
@@ -12,6 +13,12 @@ import {
   meters,
   restriction,
   maneuver,
+  local,
+  remainingSeconds,
+  targetSpeed,
+  checkpointsOn,
+  CORNER_SPEED,
+  CRUISE_SPEED,
 } from '../src/domain/route';
 import { modelMatrix } from '../src/map/truck';
 import { Vector3 } from 'three';
@@ -63,6 +70,35 @@ describe('geometry and projections', () => {
       13,
       5,
     );
+  });
+  it('turns heading continuously through corners and matches the polyline elsewhere', () => {
+    let prev = drive(mainRoute, 0).heading,
+      maxStep = 0;
+    for (let s = 0; s <= mainRoute.length; s += 0.5) {
+      const h = drive(mainRoute, s).heading;
+      maxStep = Math.max(maxStep, Math.abs(angleDelta(prev, h)));
+      prev = h;
+    }
+    expect(maxStep).toBeLessThan(5);
+    expect(drive(mainRoute, mainRoute.cumulative[1]).heading).toBeCloseTo(45, 0);
+    expect(drive(mainRoute, 100)).toEqual({
+      position: sample(mainRoute, 100).position,
+      heading: sample(mainRoute, 100).heading,
+    });
+    expect(meters(drive(mainRoute, mainRoute.cumulative[1]).position, mainRoute.points[1])).toBeLessThan(5);
+    expect(drive(mainRoute, mainRoute.length).position).toEqual(mainRoute.points.at(-1));
+  });
+  it('engine heading never steps more than a few degrees per tick', () => {
+    const e = new Engine();
+    e.play();
+    let prev = e.state.pose.heading,
+      maxStep = 0;
+    while (e.state.status === 'running') {
+      e.advance(1 / 60);
+      maxStep = Math.max(maxStep, Math.abs(angleDelta(prev, e.state.pose.heading)));
+      prev = e.state.pose.heading;
+    }
+    expect(maxStep).toBeLessThan(2);
   });
   it('projects lateral GPS noise in meters', () => {
     const p = sample(mainRoute, 120),
@@ -166,15 +202,65 @@ describe('deterministic simulation', () => {
     expect(a.state.pose).toEqual(b.state.pose);
   });
 });
+describe('scenario physics and shared profile', () => {
+  it('ETA integrates the same speed profile the engine drives', () => {
+    const e = new Engine();
+    run(e, 400);
+    expect(e.state.status).toBe('completed');
+    // Engine time includes acceleration, which remainingSeconds deliberately excludes; they must agree within a few seconds.
+    expect(Math.abs(e.state.time - remainingSeconds(mainRoute, 0))).toBeLessThan(10);
+    expect(targetSpeed(mainRoute, mainRoute.cumulative[1] + 10)).toBe(CORNER_SPEED);
+    expect(targetSpeed(mainRoute, 130)).toBe(CRUISE_SPEED);
+  });
+  it('GPS course over ground is noisy and degrades with accuracy', () => {
+    const diff = (scenario: 'baseline' | 'noise') => {
+      const e = new Engine(mainRoute, scenario);
+      let max = 0;
+      e.play();
+      for (let i = 0; i < 60 * 20; i++) {
+        e.advance(1 / 60);
+        if (e.state.raw.time === e.state.time)
+          max = Math.max(max, Math.abs(angleDelta(e.state.pose.heading, e.state.raw.heading)));
+      }
+      return max;
+    };
+    const base = diff('baseline'),
+      noisy = diff('noise');
+    expect(base).toBeGreaterThan(0.5);
+    expect(base).toBeLessThanOrEqual(4);
+    expect(noisy).toBeGreaterThan(base);
+    expect(noisy).toBeLessThanOrEqual(12);
+  });
+  it('detour leaves perpendicular to the direction of travel, not always west', () => {
+    const east = routeOf([origin, offset(origin, 3000, 0)]);
+    const e = new Engine(east, 'detour');
+    run(e, 30);
+    const [x, y] = local(e.state.pose.position, sample(east, e.state.progress).position);
+    expect(Math.abs(y)).toBeGreaterThan(50);
+    expect(Math.abs(x)).toBeLessThan(1);
+    expect(y).toBeGreaterThan(0); // left of eastbound travel is north
+  });
+});
 describe('synthetic restrictions', () => {
   it('checks height and weight within lookahead', () => {
-    expect(restriction(4.2, 16000, 100)).toBe('warning');
-    expect(restriction(3.5, 16000, 100)).toBe('clear');
-    expect(restriction(3.5, 24000, 100)).toBe('warning');
+    expect(restriction(mainRoute, 4.2, 16000, 100)).toMatchObject({
+      status: 'warning',
+      checkpoint: { maxHeight: 3.8 },
+    });
+    expect(restriction(mainRoute, 3.5, 16000, 100).status).toBe('clear');
+    expect(restriction(mainRoute, 3.5, 24000, 100).status).toBe('warning');
   });
   it('does not alert after passing and keeps unknown coverage unknown', () => {
-    expect(restriction(4.2, 16000, 700)).toBe('clear');
-    expect(restriction(NaN, 16000, 100)).toBe('unknown');
-    expect(restriction(3.5, 16000, 100, true)).toBe('unknown');
+    expect(restriction(mainRoute, 4.2, 16000, 700).status).toBe('clear');
+    expect(restriction(mainRoute, NaN, 16000, 100).status).toBe('unknown');
+    expect(restriction(alternateRoute, 3.5, 16000, 100).status).toBe('unknown');
+  });
+  it('derives checkpoints from fixture data, not route vertices', () => {
+    expect(checkpointsOn(mainRoute).map((c) => Math.round(c.progress))).toEqual([520]);
+    expect(checkpointsOn(alternateRoute)).toEqual([]);
+    const extra = { id: 'low', position: offset(origin, 0, 100), maxHeight: 3, maxWeight: 40000 };
+    const r = restriction(mainRoute, 3.5, 16000, 0, [extra]);
+    expect(r.status).toBe('warning');
+    if (r.status === 'warning') expect(r.distance).toBeCloseTo(100, 0);
   });
 });
